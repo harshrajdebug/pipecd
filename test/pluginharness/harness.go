@@ -38,6 +38,8 @@ import (
 	"github.com/pipe-cd/pipecd/pkg/model"
 	"github.com/pipe-cd/pipecd/pkg/plugin/api/v1alpha1/common"
 	"github.com/pipe-cd/pipecd/pkg/plugin/api/v1alpha1/deployment"
+	"github.com/pipe-cd/pipecd/pkg/plugin/api/v1alpha1/livestate"
+	"github.com/pipe-cd/pipecd/pkg/plugin/api/v1alpha1/planpreview"
 	"github.com/pipe-cd/pipecd/pkg/plugin/pipedservice"
 )
 
@@ -105,6 +107,16 @@ func (f *FakePiped) appendLogs(dID, sID string, blocks []*model.LogBlock) {
 	for _, b := range blocks {
 		f.logs[key(dID, sID)] = append(f.logs[key(dID, sID)], b.Log)
 	}
+}
+
+// InstallTool serves a tool from the local PATH, ignoring the requested version.
+// A missing tool is reported as an error, as when piped fails to download it.
+func (f *FakePiped) InstallTool(_ context.Context, req *pipedservice.InstallToolRequest) (*pipedservice.InstallToolResponse, error) {
+	path, err := exec.LookPath(req.Name)
+	if err != nil {
+		return nil, fmt.Errorf("harness: tool %s %s is not on PATH: %w", req.Name, req.Version, err)
+	}
+	return &pipedservice.InstallToolResponse{InstalledPath: path}, nil
 }
 
 func (f *FakePiped) ReportStageLogs(_ context.Context, req *pipedservice.ReportStageLogsRequest) (*pipedservice.ReportStageLogsResponse, error) {
@@ -176,13 +188,60 @@ func (f *FakePiped) ListStageCommands(_ context.Context, req *pipedservice.ListS
 	return &pipedservice.ListStageCommandsResponse{Commands: f.commands[key(req.DeploymentId, req.StageId)]}, nil
 }
 
-// Plugin is a running plugin process with a client for its DeploymentService.
+// Plugin is a running plugin process with clients for its services.
 type Plugin struct {
-	Deployment deployment.DeploymentServiceClient
+	Deployment  deployment.DeploymentServiceClient
+	Livestate   livestate.LivestateServiceClient
+	PlanPreview planpreview.PlanPreviewServiceClient
 
-	cmd  *exec.Cmd
-	conn *grpc.ClientConn
-	done chan struct{}
+	cmd    *exec.Cmd
+	conn   *grpc.ClientConn
+	done   chan struct{}
+	output *syncBuffer
+}
+
+// Exited reports whether the plugin process has ended.
+func (p *Plugin) Exited() bool {
+	select {
+	case <-p.done:
+		return true
+	default:
+		return false
+	}
+}
+
+// Output returns what the plugin process wrote to stdout and stderr.
+func (p *Plugin) Output() string { return p.output.String() }
+
+type syncBuffer struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+// IsolatedEnv returns an environment that keeps a plugin away from the
+// developer's real clusters and cloud accounts.
+func IsolatedEnv(t *testing.T) []string {
+	home := t.TempDir()
+	return []string{
+		"PATH=" + os.Getenv("PATH"),
+		"HOME=" + home,
+		"KUBECONFIG=" + filepath.Join(home, "no-kubeconfig"),
+		"AWS_ACCESS_KEY_ID=harness", "AWS_SECRET_ACCESS_KEY=harness", "AWS_REGION=us-east-1",
+		"AWS_EC2_METADATA_DISABLED=true", "AWS_CONFIG_FILE=" + filepath.Join(home, "none"), "AWS_SHARED_CREDENTIALS_FILE=" + filepath.Join(home, "none"),
+		"GOOGLE_APPLICATION_CREDENTIALS=" + filepath.Join(home, "none"), "CLOUDSDK_CONFIG=" + home,
+	}
 }
 
 // Stop kills the plugin process, as when piped stops.
@@ -241,6 +300,16 @@ type PluginConfig struct {
 // DeploymentService answers.
 func (h *Harness) Start(bin string, cfg PluginConfig) *Plugin {
 	h.t.Helper()
+	p, err := h.TryStart(bin, cfg)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return p
+}
+
+// TryStart is Start that returns an error when the plugin does not come up.
+func (h *Harness) TryStart(bin string, cfg PluginConfig) (*Plugin, error) {
+	h.t.Helper()
 	cfg.Port = freePort(h.t)
 	if cfg.URL == "" {
 		cfg.URL = "file://" + bin
@@ -250,7 +319,9 @@ func (h *Harness) Start(bin string, cfg PluginConfig) *Plugin {
 		h.t.Fatal(err)
 	}
 	cmd := exec.Command(bin, "start", "--piped-plugin-service", h.address, "--config", string(b))
-	cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
+	out := &syncBuffer{}
+	cmd.Stdout, cmd.Stderr = out, out
+	cmd.Env = IsolatedEnv(h.t)
 	if err := cmd.Start(); err != nil {
 		h.t.Fatal(err)
 	}
@@ -261,7 +332,12 @@ func (h *Harness) Start(bin string, cfg PluginConfig) *Plugin {
 	if err != nil {
 		h.t.Fatal(err)
 	}
-	p := &Plugin{Deployment: deployment.NewDeploymentServiceClient(conn), cmd: cmd, conn: conn, done: done}
+	p := &Plugin{
+		Deployment:  deployment.NewDeploymentServiceClient(conn),
+		Livestate:   livestate.NewLivestateServiceClient(conn),
+		PlanPreview: planpreview.NewPlanPreviewServiceClient(conn),
+		cmd:         cmd, conn: conn, done: done, output: out,
+	}
 	h.t.Cleanup(func() {
 		select {
 		case <-done:
@@ -276,15 +352,15 @@ func (h *Harness) Start(bin string, cfg PluginConfig) *Plugin {
 		_, err := p.Deployment.FetchDefinedStages(ctx, &deployment.FetchDefinedStagesRequest{})
 		cancel()
 		if err == nil {
-			return p
+			return p, nil
 		}
 		select {
 		case <-done:
-			h.t.Fatalf("plugin %s exited before it was ready: %v", cfg.Name, err)
+			return nil, fmt.Errorf("plugin %s exited before it was ready: %v\n%s", cfg.Name, err, out.String())
 		default:
 		}
 		if time.Now().After(deadline) {
-			h.t.Fatalf("plugin %s not ready: %v", cfg.Name, err)
+			return nil, fmt.Errorf("plugin %s not ready: %v", cfg.Name, err)
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
